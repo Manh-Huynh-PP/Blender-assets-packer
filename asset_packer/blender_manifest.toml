@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "asset_packer"
+version = "1.6.1"
+name = "Asset Packer"
+tagline = "Pack all external assets: images, sequences, simulations, camera backgrounds, HDRI environments, material textures"
+maintainer = "Manh Huynh"
+type = "add-on"
+
+# Optional: Add a link to your GitHub if/when you have it.
+# website = "https://github.com/manhhuynh/asset-packer"
+
+[blender]
+min_version = "4.2.0"
+
+[license]
+name = "GPL-3.0-or-later"

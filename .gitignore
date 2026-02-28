@@ -1,0 +1,23 @@
+# Python caching
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Blender
+*.blend
+*.blend1
+*.blend2
+*.blend@
+*.crash.txt
+blendcache_*/
+.blend_autosave/
+
+# Build and Packaging
+*.zip
+*.tar.gz
+build/
+dist/
+
+# OS Specific
+.DS_Store
+Thumbs.db
