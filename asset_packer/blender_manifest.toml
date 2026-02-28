@@ -7,8 +7,9 @@ tagline = "Pack all external assets: images, sequences, simulations, camera back
 maintainer = "Manh Huynh"
 type = "add-on"
 
-# Optional: Add a link to your GitHub if/when you have it.
-# website = "https://github.com/manhhuynh/asset-packer"
+# Optional: Maintainer links
+website = "https://manhhuynh.work"
+copyright = "2024 Manh Huynh"
 
 [blender]
 min_version = "4.2.0"
