@@ -40,7 +40,17 @@ class ASSETPACKER_PT_main_panel(Panel):
         box.prop(props, "include_blend")
         box.prop(props, "auto_save")
         box.prop(props, "relink_assets")
+        box.prop(props, "include_libraries")
+        box.prop(props, "include_fonts_sounds")
         box.prop(props, "include_addons")
+        
+        # Scene Scope
+        layout.separator()
+        scope_box = layout.box()
+        scope_box.label(text="Scene Scope:", icon='SCENE_DATA')
+        scope_box.prop(props, "scene_scope", text="")
+        if props.scene_scope == 'SELECTED':
+            scope_box.prop_search(props, "target_scene_name", bpy.data, "scenes", text="Scene")
         
         
         # Main action button
@@ -91,21 +101,24 @@ class ASSETPACKER_AddonPreferences(AddonPreferences):
         box = layout.box()
         box.label(text="Blender Asset Packer — What gets scanned & packed:", icon='INFO')
         col = box.column(align=True)
-        col.label(text="• All external images (with sequences)")
+        col.label(text="• Linked Libraries (external .blend files & overrides)")
+        col.label(text="• All external images, UDIM tiles & sequences")
         col.label(text="• Camera background images & videos")
         col.label(text="• Movie clips & video strips")
         col.label(text="• World environment (HDRI)")
-        col.label(text="• Material node textures & videos")
+        col.label(text="• Material & Shader/Geometry node group textures")
         col.label(text="• Video Sequence Editor assets")
         col.label(text="• Compositor node assets")
         col.label(text="• Simulations & Caches (FLIP, Cloth, Particles, Geo Nodes, VDB)")
-        col.label(text="• Other linked assets")
+        col.label(text="• 3D Text Fonts (.ttf, .otf) & Sounds/Audio")
+        col.label(text="• Light IES photometric profiles")
         col.label(text="• Enabled Blender add-ons (optional)")
         
         layout.separator()
         tip = layout.box()
         tip.label(text="Notes:", icon='DOT')
-        tip.label(text="• Image sequences are detected by common numbering patterns")
+        tip.label(text="• Linked .blend files are copied and their Library datablocks are relinked to relative paths")
+        tip.label(text="• Image sequences & UDIMs are detected automatically")
         tip.label(text="• Caches are discovered automatically and copy their whole folder")
         tip.label(text="• Relinking updates paths to relative in the copied .blend file (if enabled)")
         tip.label(text="• Add-ons are copied into _addons/ and are not relinked")

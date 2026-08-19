@@ -1,18 +1,18 @@
 schema_version = "1.0.0"
 
 id = "asset_packer"
-version = "1.6.1"
+version = "1.9.0"
 name = "Asset Packer"
-tagline = "Pack all external assets: images, sequences, simulations, camera backgrounds, HDRI environments, material textures"
+tagline = "Pack all external assets: linked blend libraries, images, sequences, simulations, camera backgrounds, HDRI environments, material textures, fonts, sounds"
 maintainer = "Manh Huynh"
 type = "add-on"
 
 # Optional: Maintainer links
 website = "https://manhhuynh.work"
-copyright = "2024 Manh Huynh"
+copyright = ["2024 Manh Huynh"]
+license = ["GPL-3.0-or-later"]
 
-[blender]
-min_version = "4.2.0"
 
-[license]
-name = "GPL-3.0-or-later"
+blender_version_min = "4.2.0"
+
+

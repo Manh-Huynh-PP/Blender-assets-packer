@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Asset Packer",
     "author": "Manh Huynh",
-    "version": (1, 6, 1),
-    "blender": (2, 80, 0),
+    "version": (1, 9, 0),
+    "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Asset Packer",
-    "description": "Pack all external assets: images, sequences, simulations, camera backgrounds, HDRI environments, material textures",
+    "description": "Pack all external assets: linked blend libraries, images, sequences, simulations, camera backgrounds, HDRI environments, material textures, fonts, sounds",
     "warning": "",
     "doc_url": "",
     "category": "Import-Export",

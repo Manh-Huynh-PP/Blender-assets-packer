@@ -17,51 +17,72 @@ class ASSETPACKER_OT_scan_assets(Operator):
     bl_idname = "assetpacker.scan_assets"
     bl_label = "Scan & Pack Assets"
     bl_options = {'REGISTER', 'UNDO'}
-    
+    # Extension constants for cleaner checks
+    IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.tif', '.tiff', '.tga', '.exr', '.dpx', '.cin', '.hdr', '.bmp'}
+    VIDEO_EXTS = {'.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv'}
+
+    # Sequence detection patterns: (regex, pattern_type)
+    # Ordered from most specific to least specific.
+    # Supports both end-frame (name_0001.exr) and middle-frame (name_0001_depth.exr, Tennis00000_depth.exr).
+    SEQ_PATTERNS = [
+        # 1. End frame with dot: prefix.NNNN.ext (4+ digits)
+        (r'^(.*\.)(\d{4,})(\.[^.]+)$', 'dot'),
+        # 2. End frame with dot: prefix.NNN.ext (3 digits)
+        (r'^(.*\.)(\d{3})(\.[^.]+)$', 'dot'),
+        # 3. End frame with delimiter: prefix_NNNN.ext or prefix-NNNN.ext
+        (r'^(.*[_-])(\d{3,})(\.[^.]+)$', 'delim'),
+        # 4. Middle frame with delimiter: prefix_NNNNN_suffix.ext or prefix.NNNNN.suffix.ext (e.g. Man running_00000_depth.exr)
+        (r'^(.*[_\.-])(\d{3,})([_\.-][^/\\]+\.[^.]+)$', 'middle_delim'),
+        # 5. Middle frame without delimiter before digits: prefixNNNNN_suffix.ext (e.g. Tennis00000_depth.exr)
+        (r'^(.*?)(\d{3,})([_\.-][^/\\]+\.[^.]+)$', 'middle_suffix'),
+        # 6. End frame bare: prefixNNNN.ext
+        (r'^(.*?)(\d{3,})(\.[^.]+)$', 'bare'),
+    ]
+
     def detect_image_sequence(self, filepath):
-        """Detect if a file is part of an image sequence and return all files in sequence"""
+        """Detect if a file is part of an image sequence and return all files in sequence.
+        
+        Supports standard sequences (e.g. file.0001.png, file_0001.exr) as well as
+        middle-frame sequences (e.g. Man running_00000_depth.exr, Tennis00000_depth.exr).
+        
+        Returns a list of absolute paths. If the file is not part of a sequence,
+        returns an empty list (caller decides how to handle the single file).
+        If the source file doesn't exist on disk, also returns empty list.
+        """
         if not os.path.exists(filepath):
-            return [filepath]
+            return []
             
         dir_path = os.path.dirname(filepath)
         filename = os.path.basename(filepath)
+        escaped_dir = glob.escape(dir_path)
         
-        # Common image sequence patterns - fixed regex
-        patterns = [
-            r'(.+?)(\d{4,})(\.[^.]+)$',  # file.0001.ext (4+ digits)
-            r'(.+?)_(\d{3,})(\.[^.]+)$',  # file_001.ext (underscore + 3+ digits)
-            r'(.+?)(\d{3,})(\.[^.]+)$'    # file001.ext (3+ digits)
-        ]
-        
-        for pattern in patterns:
+        for pattern, ptype in self.SEQ_PATTERNS:
             match = re.match(pattern, filename)
-            if match:
-                prefix = match.group(1)
-                number_part = match.group(2)
-                suffix = match.group(3)
-                
-                # Create search pattern for glob
-                if '_' in pattern:  # underscore pattern
-                    search_pattern = f"{prefix}_*{suffix}"
-                else:
-                    search_pattern = f"{prefix}*{suffix}"
-                
-                search_path = os.path.join(dir_path, search_pattern)
-                potential_files = glob.glob(search_path)
-                
-                # Filter files that match the exact pattern
-                sequence_files = []
-                for pf in potential_files:
-                    pf_name = os.path.basename(pf)
-                    if re.match(pattern, pf_name):
-                        sequence_files.append(pf)
-                
-                # If we found more than 1 file, it's a sequence
-                if len(sequence_files) > 1:
-                    return sorted(sequence_files)
+            if not match:
+                continue
+
+            prefix = match.group(1)
+            suffix = match.group(3)
+            
+            # Build glob search pattern
+            esc_prefix = glob.escape(prefix)
+            esc_suffix = glob.escape(suffix)
+            search_glob = f"{esc_prefix}*{esc_suffix}"
+            
+            search_path = os.path.join(escaped_dir, search_glob)
+            potential_files = glob.glob(search_path)
+            
+            # Filter: only keep files whose basenames match the EXACT same regex pattern
+            sequence_files = [
+                pf for pf in potential_files
+                if re.match(pattern, os.path.basename(pf))
+            ]
+            
+            if len(sequence_files) > 1:
+                return sorted(sequence_files)
         
-        # Not a sequence, return original file
-        return [filepath]
+        # No sequence detected
+        return []
     
     def relink_assets_to_packed_file(self, blend_file_path, asset_mapping, original_blend_dir):
         """Relink all assets using strictly absolute mapping logic instead of find_missing_files"""
@@ -76,11 +97,26 @@ class ASSETPACKER_OT_scan_assets(Operator):
             relink_count = 0
             missing_count = 0
             
-            def _get_original_abs(filepath):
-                # We want to resolve the `//` in the original blend file's context.
-                if filepath.startswith("//"):
-                    return os.path.abspath(os.path.join(original_blend_dir, filepath[2:]))
-                return os.path.abspath(filepath)
+            def _get_original_abs(filepath, library=None):
+                # We want to resolve the `//` in the original blend file's context,
+                # or relative to the library .blend file if this datablock comes from a linked library.
+                if not filepath:
+                    return ""
+                try:
+                    if library and getattr(library, 'filepath', None):
+                        return os.path.abspath(bpy.path.abspath(filepath, library=library))
+                    return os.path.abspath(bpy.path.abspath(filepath, start=original_blend_dir))
+                except Exception:
+                    if filepath.startswith("//"):
+                        clean_rel = filepath[2:].lstrip("/\\")
+                        base_dir = original_blend_dir
+                        if library and getattr(library, 'filepath', None):
+                            try:
+                                base_dir = os.path.dirname(os.path.abspath(bpy.path.abspath(library.filepath, start=original_blend_dir)))
+                            except Exception:
+                                pass
+                        return os.path.abspath(os.path.join(base_dir, clean_rel))
+                    return os.path.abspath(filepath)
             
             # Helper: resolve new packed path for an original absolute path
             def _resolve_new_path(old_abs_path: str):
@@ -129,7 +165,7 @@ class ASSETPACKER_OT_scan_assets(Operator):
             # Check images
             for img in bpy.data.images:
                 if not img.packed_file and img.filepath:
-                    old_abs = _get_original_abs(img.filepath)
+                    old_abs = _get_original_abs(img.filepath, library=getattr(img, 'library', None))
                     new_mapped = _resolve_new_path(old_abs)
                     if new_mapped:
                         try:
@@ -146,7 +182,7 @@ class ASSETPACKER_OT_scan_assets(Operator):
             # Check movie clips
             for clip in getattr(bpy.data, 'movieclips', []):
                 if clip.filepath:
-                    old_abs = _get_original_abs(clip.filepath)
+                    old_abs = _get_original_abs(clip.filepath, library=getattr(clip, 'library', None))
                     new_mapped = _resolve_new_path(old_abs)
                     if new_mapped:
                         try:
@@ -162,10 +198,12 @@ class ASSETPACKER_OT_scan_assets(Operator):
             
             # Check camera background images and videos
             for camera in bpy.data.cameras:
+                cam_lib = getattr(camera, 'library', None)
                 if hasattr(camera, 'background_images'):
                     for bg_img in camera.background_images:
                         if bg_img.image and not bg_img.image.packed_file and bg_img.image.filepath:
-                            old_abs = _get_original_abs(bg_img.image.filepath)
+                            img_lib = getattr(bg_img.image, 'library', cam_lib)
+                            old_abs = _get_original_abs(bg_img.image.filepath, library=img_lib)
                             new_mapped = _resolve_new_path(old_abs)
                             if new_mapped:
                                 try:
@@ -183,7 +221,8 @@ class ASSETPACKER_OT_scan_assets(Operator):
                 if hasattr(camera, 'background_clips'):
                     for bg_clip in camera.background_clips:
                         if bg_clip.clip and bg_clip.clip.filepath:
-                            old_abs = _get_original_abs(bg_clip.clip.filepath)
+                            clip_lib = getattr(bg_clip.clip, 'library', cam_lib)
+                            old_abs = _get_original_abs(bg_clip.clip.filepath, library=clip_lib)
                             new_mapped = _resolve_new_path(old_abs)
                             if new_mapped:
                                 try:
@@ -199,11 +238,13 @@ class ASSETPACKER_OT_scan_assets(Operator):
             
             # Check world environment textures
             for world in bpy.data.worlds:
+                world_lib = getattr(world, 'library', None)
                 if world.node_tree:
                     for node in world.node_tree.nodes:
                         if node.type == 'TEX_ENVIRONMENT' and hasattr(node, 'image'):
                             if node.image and not node.image.packed_file and node.image.filepath:
-                                old_abs = _get_original_abs(node.image.filepath)
+                                img_lib = getattr(node.image, 'library', world_lib)
+                                old_abs = _get_original_abs(node.image.filepath, library=img_lib)
                                 new_mapped = _resolve_new_path(old_abs)
                                 if new_mapped:
                                     try:
@@ -219,11 +260,13 @@ class ASSETPACKER_OT_scan_assets(Operator):
             
             # Check material texture nodes
             for material in bpy.data.materials:
+                mat_lib = getattr(material, 'library', None)
                 if material.node_tree:
                     for node in material.node_tree.nodes:
                         if node.type == 'TEX_IMAGE' and hasattr(node, 'image'):
                             if node.image and not node.image.packed_file and node.image.filepath:
-                                old_abs = _get_original_abs(node.image.filepath)
+                                img_lib = getattr(node.image, 'library', mat_lib)
+                                old_abs = _get_original_abs(node.image.filepath, library=img_lib)
                                 new_mapped = _resolve_new_path(old_abs)
                                 if new_mapped:
                                     try:
@@ -240,7 +283,8 @@ class ASSETPACKER_OT_scan_assets(Operator):
                         # Check for movie texture nodes (newer Blender versions)
                         elif node.type == 'TEX_MOVIE' and hasattr(node, 'movie'):
                             if node.movie and node.movie.filepath:
-                                old_abs = _get_original_abs(node.movie.filepath)
+                                movie_lib = getattr(node.movie, 'library', mat_lib)
+                                old_abs = _get_original_abs(node.movie.filepath, library=movie_lib)
                                 new_mapped = _resolve_new_path(old_abs)
                                 if new_mapped:
                                     try:
@@ -308,7 +352,7 @@ class ASSETPACKER_OT_scan_assets(Operator):
                 for node in comp_tree.nodes:
                     if node.type == 'IMAGE' and hasattr(node, 'image'):
                         if node.image and not node.image.packed_file and node.image.filepath:
-                            old_abs = _get_original_abs(node.image.filepath)
+                            old_abs = _get_original_abs(node.image.filepath, library=getattr(node.image, 'library', None))
                             new_mapped = _resolve_new_path(old_abs)
                             if new_mapped:
                                 try:
@@ -324,7 +368,7 @@ class ASSETPACKER_OT_scan_assets(Operator):
                     
                     elif node.type == 'MOVIE_CLIP' and hasattr(node, 'clip'):
                         if node.clip and node.clip.filepath:
-                            old_abs = _get_original_abs(node.clip.filepath)
+                            old_abs = _get_original_abs(node.clip.filepath, library=getattr(node.clip, 'library', None))
                             new_mapped = _resolve_new_path(old_abs)
                             if new_mapped:
                                 try:
@@ -341,7 +385,7 @@ class ASSETPACKER_OT_scan_assets(Operator):
             # Check Volumes
             for volume in getattr(bpy.data, 'volumes', []):
                 if volume.filepath:
-                    old_abs = _get_original_abs(volume.filepath)
+                    old_abs = _get_original_abs(volume.filepath, library=getattr(volume, 'library', None))
                     new_mapped = _resolve_new_path(old_abs)
                     if new_mapped:
                         try:
@@ -358,7 +402,7 @@ class ASSETPACKER_OT_scan_assets(Operator):
             # Check Cache Files (Alembic)
             for cache_file in getattr(bpy.data, 'cache_files', []):
                 if cache_file.filepath:
-                    old_abs = _get_original_abs(cache_file.filepath)
+                    old_abs = _get_original_abs(cache_file.filepath, library=getattr(cache_file, 'library', None))
                     new_mapped = _resolve_new_path(old_abs)
                     if new_mapped:
                         try:
@@ -373,10 +417,10 @@ class ASSETPACKER_OT_scan_assets(Operator):
                         print(f"RELINK CACHE FILE MISSING: {cache_file.name} → {cache_file.filepath}")
 
             # Relink Physics / Point Caches
-            def _relink_point_cache(pt_cache):
+            def _relink_point_cache(pt_cache, library=None):
                 nonlocal relink_count, missing_count
                 if getattr(pt_cache, 'use_external', False) and getattr(pt_cache, 'filepath', ""):
-                    old_abs = _get_original_abs(pt_cache.filepath)
+                    old_abs = _get_original_abs(pt_cache.filepath, library=library)
                     new_mapped = _resolve_new_path(old_abs)
                     if new_mapped:
                         try:
@@ -390,12 +434,12 @@ class ASSETPACKER_OT_scan_assets(Operator):
                         missing_count += 1
                         print(f"RELINK POINT CACHE MISSING: {pt_cache.name} → {pt_cache.filepath}")
 
-            def _relink_directory(obj_or_mod, attr_name):
+            def _relink_directory(obj_or_mod, attr_name, library=None):
                 nonlocal relink_count, missing_count
                 if hasattr(obj_or_mod, attr_name):
                     dir_path = getattr(obj_or_mod, attr_name, "")
                     if dir_path:
-                        old_abs = _get_original_abs(dir_path)
+                        old_abs = _get_original_abs(dir_path, library=library)
                         new_mapped = _resolve_new_path(old_abs)
                         if new_mapped:
                             try:
@@ -409,31 +453,153 @@ class ASSETPACKER_OT_scan_assets(Operator):
                             missing_count += 1
                             print(f"RELINK DIR MISSING: {getattr(obj_or_mod, 'name', 'unnamed')} ({attr_name})")
 
+            # Check Linked Libraries (external .blend files)
+            for lib in getattr(bpy.data, 'libraries', []):
+                if lib.filepath:
+                    old_abs = _get_original_abs(lib.filepath, library=getattr(lib, 'library', None))
+                    new_mapped = _resolve_new_path(old_abs)
+                    if new_mapped:
+                        try:
+                            rel_path = os.path.relpath(new_mapped, blend_dir)
+                            lib.filepath = "//" + rel_path.replace("\\", "/")
+                            relink_count += 1
+                            print(f"MANUAL RELINK LIBRARY: {lib.name} → {lib.filepath}")
+                        except Exception as e:
+                            print(f"MANUAL RELINK LIBRARY ERROR: {e}")
+                    else:
+                        missing_count += 1
+                        print(f"RELINK LIBRARY MISSING: {lib.name} → {lib.filepath}")
+
+            # Check 3D Fonts
+            for font in getattr(bpy.data, 'fonts', []):
+                if not getattr(font, 'packed_file', None) and font.filepath and font.filepath != "<builtin>":
+                    old_abs = _get_original_abs(font.filepath, library=getattr(font, 'library', None))
+                    new_mapped = _resolve_new_path(old_abs)
+                    if new_mapped:
+                        try:
+                            rel_path = os.path.relpath(new_mapped, blend_dir)
+                            font.filepath = "//" + rel_path.replace("\\", "/")
+                            relink_count += 1
+                            print(f"MANUAL RELINK FONT: {font.name} → {font.filepath}")
+                        except Exception as e:
+                            print(f"MANUAL RELINK FONT ERROR: {e}")
+                    else:
+                        missing_count += 1
+                        print(f"RELINK FONT MISSING: {font.name} → {font.filepath}")
+
+            # Check Sound / Audio datablocks
+            for sound in getattr(bpy.data, 'sounds', []):
+                if not getattr(sound, 'packed_file', None) and sound.filepath:
+                    old_abs = _get_original_abs(sound.filepath, library=getattr(sound, 'library', None))
+                    new_mapped = _resolve_new_path(old_abs)
+                    if new_mapped:
+                        try:
+                            rel_path = os.path.relpath(new_mapped, blend_dir)
+                            sound.filepath = "//" + rel_path.replace("\\", "/")
+                            relink_count += 1
+                            print(f"MANUAL RELINK SOUND: {sound.name} → {sound.filepath}")
+                        except Exception as e:
+                            print(f"MANUAL RELINK SOUND ERROR: {e}")
+                    else:
+                        missing_count += 1
+                        print(f"RELINK SOUND MISSING: {sound.name} → {sound.filepath}")
+
+            # Check Standalone / Nested Node Groups (Geometry nodes, shader node groups)
+            for ng in getattr(bpy.data, 'node_groups', []):
+                ng_lib = getattr(ng, 'library', None)
+                if getattr(ng, 'nodes', None):
+                    for node in ng.nodes:
+                        if node.type == 'TEX_IMAGE' and hasattr(node, 'image') and node.image:
+                            if not node.image.packed_file and node.image.filepath:
+                                img_lib = getattr(node.image, 'library', ng_lib)
+                                old_abs = _get_original_abs(node.image.filepath, library=img_lib)
+                                new_mapped = _resolve_new_path(old_abs)
+                                if new_mapped:
+                                    try:
+                                        rel_path = os.path.relpath(new_mapped, blend_dir)
+                                        node.image.filepath = "//" + rel_path.replace("\\", "/")
+                                        relink_count += 1
+                                        print(f"MANUAL RELINK NODE GROUP IMAGE: {node.image.name} in {ng.name} → {node.image.filepath}")
+                                    except Exception as e:
+                                        print(f"MANUAL RELINK NODE GROUP IMAGE ERROR: {e}")
+                                else:
+                                    missing_count += 1
+                                    print(f"RELINK NODE GROUP IMAGE MISSING: {node.image.name} in {ng.name}")
+                        elif node.type == 'TEX_ENVIRONMENT' and hasattr(node, 'image') and node.image:
+                            if not node.image.packed_file and node.image.filepath:
+                                img_lib = getattr(node.image, 'library', ng_lib)
+                                old_abs = _get_original_abs(node.image.filepath, library=img_lib)
+                                new_mapped = _resolve_new_path(old_abs)
+                                if new_mapped:
+                                    try:
+                                        rel_path = os.path.relpath(new_mapped, blend_dir)
+                                        node.image.filepath = "//" + rel_path.replace("\\", "/")
+                                        relink_count += 1
+                                        print(f"MANUAL RELINK NODE GROUP ENV: {node.image.name} in {ng.name} → {node.image.filepath}")
+                                    except Exception as e:
+                                        print(f"MANUAL RELINK NODE GROUP ENV ERROR: {e}")
+                                else:
+                                    missing_count += 1
+                                    print(f"RELINK NODE GROUP ENV MISSING: {node.image.name} in {ng.name}")
+
+            # Check Light IES / Textures
+            for light in getattr(bpy.data, 'lights', []):
+                light_lib = getattr(light, 'library', None)
+                if getattr(light, 'node_tree', None):
+                    for node in light.node_tree.nodes:
+                        if node.type == 'TEX_IES' and hasattr(node, 'filepath') and node.filepath:
+                            old_abs = _get_original_abs(node.filepath, library=light_lib)
+                            new_mapped = _resolve_new_path(old_abs)
+                            if new_mapped:
+                                try:
+                                    rel_path = os.path.relpath(new_mapped, blend_dir)
+                                    node.filepath = "//" + rel_path.replace("\\", "/")
+                                    relink_count += 1
+                                    print(f"MANUAL RELINK IES: {node.name} → {node.filepath}")
+                                except Exception as e:
+                                    print(f"MANUAL RELINK IES ERROR: {e}")
+                            else:
+                                missing_count += 1
+                                print(f"RELINK IES MISSING: {node.name} → {node.filepath}")
+                        elif node.type == 'TEX_IMAGE' and hasattr(node, 'image') and node.image:
+                            if not node.image.packed_file and node.image.filepath:
+                                img_lib = getattr(node.image, 'library', light_lib)
+                                old_abs = _get_original_abs(node.image.filepath, library=img_lib)
+                                new_mapped = _resolve_new_path(old_abs)
+                                if new_mapped:
+                                    try:
+                                        rel_path = os.path.relpath(new_mapped, blend_dir)
+                                        node.image.filepath = "//" + rel_path.replace("\\", "/")
+                                        relink_count += 1
+                                    except Exception as e:
+                                        print(f"MANUAL RELINK LIGHT IMAGE ERROR: {e}")
+
             for obj in bpy.data.objects:
+                obj_lib = getattr(obj, 'library', None)
                 for mod in obj.modifiers:
                     if mod.type == 'FLUID':
                         if hasattr(mod, 'domain_settings') and mod.domain_settings:
                             ds = mod.domain_settings
-                            _relink_directory(ds, 'cache_directory')
-                            _relink_directory(ds, 'noise_cache_directory')
-                            _relink_directory(ds, 'mesh_cache_directory')
-                            _relink_directory(ds, 'particles_cache_directory')
+                            _relink_directory(ds, 'cache_directory', library=obj_lib)
+                            _relink_directory(ds, 'noise_cache_directory', library=obj_lib)
+                            _relink_directory(ds, 'mesh_cache_directory', library=obj_lib)
+                            _relink_directory(ds, 'particles_cache_directory', library=obj_lib)
                     elif mod.type == 'NODES':
-                        _relink_directory(mod, 'bake_directory')
+                        _relink_directory(mod, 'bake_directory', library=obj_lib)
                     elif mod.type == 'CLOTH':
                         if hasattr(mod, 'point_cache') and mod.point_cache:
-                            _relink_point_cache(mod.point_cache)
+                            _relink_point_cache(mod.point_cache, library=obj_lib)
                     elif mod.type == 'SOFT_BODY':
                         if hasattr(mod, 'point_cache') and mod.point_cache:
-                            _relink_point_cache(mod.point_cache)
+                            _relink_point_cache(mod.point_cache, library=obj_lib)
                     elif mod.type == 'DYNAMIC_PAINT':
                         if hasattr(mod, 'canvas_settings') and mod.canvas_settings:
                             for surface in mod.canvas_settings.canvas_surfaces:
                                 if hasattr(surface, 'point_cache') and surface.point_cache:
-                                    _relink_point_cache(surface.point_cache)
+                                    _relink_point_cache(surface.point_cache, library=obj_lib)
                 for psys in obj.particle_systems:
                     if hasattr(psys, 'point_cache') and psys.point_cache:
-                        _relink_point_cache(psys.point_cache)
+                        _relink_point_cache(psys.point_cache, library=obj_lib)
             
             for scene in bpy.data.scenes:
                 if hasattr(scene, 'rigidbody_world') and scene.rigidbody_world:
@@ -441,13 +607,761 @@ class ASSETPACKER_OT_scan_assets(Operator):
                         _relink_point_cache(scene.rigidbody_world.point_cache)
 
             print(f"DEBUG: Total relinked: {relink_count}, Missing: {missing_count}")
-            print(f"DEBUG: Breakdown - Images: data.images, Camera BGs, World Envs, Material Textures")
+            print(f"DEBUG: Breakdown - Images, Libraries, Fonts, Sounds, Point Caches, Node Groups")
             return relink_count
             
         except Exception as e:
             print(f"RELINK ERROR: {e}")
             return 0
     
+    def _collect_images_from_node_tree(self, node_tree, collected_images):
+        """Recursively collect Image datablocks from a node tree."""
+        if not node_tree:
+            return
+        for node in node_tree.nodes:
+            if node.type in ('TEX_IMAGE', 'TEX_ENVIRONMENT') and hasattr(node, 'image') and node.image:
+                collected_images.add(node.image)
+            elif node.type == 'TEX_IES' and hasattr(node, 'filepath') and node.filepath:
+                # IES files are not Image datablocks, handled separately
+                pass
+            # Recurse into group nodes
+            if node.type == 'GROUP' and hasattr(node, 'node_tree') and node.node_tree:
+                self._collect_images_from_node_tree(node.node_tree, collected_images)
+
+    def collect_scene_assets(self, scene, props):
+        """Collect all external assets referenced by a specific Scene's dependency tree.
+        
+        Returns a dict with keys: images, videos, sequences, other, folders, libraries, fonts, sounds.
+        """
+        def norm_path(p, library=None):
+            if not p:
+                return ""
+            try:
+                if library and getattr(library, 'filepath', None):
+                    return os.path.abspath(bpy.path.abspath(p, library=library))
+                return os.path.abspath(bpy.path.abspath(p))
+            except Exception:
+                if p.startswith("//") and library and getattr(library, 'filepath', None):
+                    try:
+                        lib_dir = os.path.dirname(os.path.abspath(bpy.path.abspath(library.filepath)))
+                        clean_rel = p[2:].lstrip("/\\")
+                        return os.path.abspath(os.path.join(lib_dir, clean_rel))
+                    except Exception:
+                        pass
+                return os.path.abspath(p)
+
+        assets = {
+            "images": [], "videos": [], "other": [], "sequences": [],
+            "folders": [], "libraries": [], "fonts": [], "sounds": []
+        }
+        
+        # Collect Image datablocks used by this scene
+        scene_images = set()   # set of bpy.data.images datablocks
+        scene_materials = set()
+        scene_worlds = set()
+        scene_cameras_data = set()
+        scene_lights_data = set()
+        scene_volumes = set()
+        scene_speakers = set()
+        scene_fonts_data = set()
+        scene_movieclips = set()
+        scene_cache_files = set()
+        scene_objects = set()
+
+        # 1. Gather all objects in the scene's collection tree
+        if hasattr(scene, 'collection') and hasattr(scene.collection, 'all_objects'):
+            for obj in scene.collection.all_objects:
+                scene_objects.add(obj)
+        
+        # Also handle instanced collections recursively
+        def _gather_instance_collections(obj, visited):
+            if obj in visited:
+                return
+            visited.add(obj)
+            if obj.instance_collection:
+                for child_obj in obj.instance_collection.all_objects:
+                    scene_objects.add(child_obj)
+                    _gather_instance_collections(child_obj, visited)
+        
+        visited = set()
+        for obj in list(scene_objects):
+            if getattr(obj, 'instance_collection', None):
+                _gather_instance_collections(obj, visited)
+        
+        # 2. From objects, gather data references
+        for obj in scene_objects:
+            obj_lib = getattr(obj, 'library', None)
+            # Mesh/Curve/Surface → materials
+            if hasattr(obj, 'material_slots'):
+                for slot in obj.material_slots:
+                    if slot.material:
+                        scene_materials.add(slot.material)
+            
+            # Camera
+            if obj.type == 'CAMERA' and obj.data:
+                scene_cameras_data.add(obj.data)
+            
+            # Light
+            if obj.type == 'LIGHT' and obj.data:
+                scene_lights_data.add(obj.data)
+            
+            # Speaker → sound
+            if obj.type == 'SPEAKER' and obj.data and hasattr(obj.data, 'sound') and obj.data.sound:
+                scene_speakers.add(obj.data.sound)
+            
+            # Volume
+            if obj.type == 'VOLUME' and obj.data:
+                scene_volumes.add(obj.data)
+            
+            # Font (Text objects)
+            if obj.type == 'FONT' and obj.data:
+                if hasattr(obj.data, 'font') and obj.data.font:
+                    scene_fonts_data.add(obj.data.font)
+                if hasattr(obj.data, 'font_bold') and obj.data.font_bold:
+                    scene_fonts_data.add(obj.data.font_bold)
+                if hasattr(obj.data, 'font_italic') and obj.data.font_italic:
+                    scene_fonts_data.add(obj.data.font_italic)
+                if hasattr(obj.data, 'font_bold_italic') and obj.data.font_bold_italic:
+                    scene_fonts_data.add(obj.data.font_bold_italic)
+            
+            # Modifiers: cache dirs, GeoNodes bake dirs, MeshSequenceCache
+            for mod in obj.modifiers:
+                if mod.type == 'FLUID' and hasattr(mod, 'domain_settings') and mod.domain_settings:
+                    ds = mod.domain_settings
+                    for attr in ('cache_directory', 'noise_cache_directory', 'mesh_cache_directory', 'particles_cache_directory'):
+                        d = getattr(ds, attr, '')
+                        if d:
+                            nd = norm_path(d, library=obj_lib)
+                            if os.path.exists(nd) and os.path.isdir(nd):
+                                assets['folders'].append(nd)
+                elif mod.type == 'NODES':
+                    bd = getattr(mod, 'bake_directory', '')
+                    if bd:
+                        nd = norm_path(bd, library=obj_lib)
+                        if os.path.exists(nd) and os.path.isdir(nd):
+                            assets['folders'].append(nd)
+                    # GeoNodes tree images
+                    if hasattr(mod, 'node_group') and mod.node_group:
+                        self._collect_images_from_node_tree(mod.node_group, scene_images)
+                elif mod.type == 'MESH_SEQUENCE_CACHE':
+                    if hasattr(mod, 'cache_file') and mod.cache_file:
+                        scene_cache_files.add(mod.cache_file)
+                elif mod.type in ('CLOTH', 'SOFT_BODY'):
+                    if getattr(mod, 'point_cache', None) and getattr(mod.point_cache, 'use_external', False):
+                        fp = getattr(mod.point_cache, 'filepath', '')
+                        if fp:
+                            nd = norm_path(fp, library=obj_lib)
+                            parent = os.path.dirname(nd)
+                            if os.path.exists(parent):
+                                assets['folders'].append(parent)
+            
+            # Particle systems
+            for psys in obj.particle_systems:
+                if getattr(psys, 'point_cache', None) and getattr(psys.point_cache, 'use_external', False):
+                    fp = getattr(psys.point_cache, 'filepath', '')
+                    if fp:
+                        nd = norm_path(fp, library=obj_lib)
+                        parent = os.path.dirname(nd)
+                        if os.path.exists(parent):
+                            assets['folders'].append(parent)
+
+        # 3. Scene-level references
+        # World
+        if scene.world:
+            scene_worlds.add(scene.world)
+        
+        # Compositor
+        if getattr(scene, 'use_nodes', False) and getattr(scene, 'node_tree', None):
+            self._collect_images_from_node_tree(scene.node_tree, scene_images)
+            # Compositor movie clips
+            for node in scene.node_tree.nodes:
+                if node.type == 'MOVIE_CLIP' and hasattr(node, 'clip') and node.clip:
+                    scene_movieclips.add(node.clip)
+        
+        # VSE
+        vse_strips = get_vse_sequences(scene)
+        if vse_strips:
+            for strip in vse_strips:
+                if hasattr(strip, 'filepath') and strip.filepath:
+                    path = norm_path(strip.filepath)
+                    ext = os.path.splitext(path)[1].lower()
+                    if ext in self.VIDEO_EXTS:
+                        assets['videos'].append(path)
+                    elif ext in self.IMAGE_EXTS:
+                        seq = self.detect_image_sequence(path)
+                        if seq:
+                            assets['sequences'].extend(seq)
+                        else:
+                            assets['images'].append(path)
+                    else:
+                        assets['other'].append(path)
+                elif hasattr(strip, 'directory') and strip.directory:
+                    if hasattr(strip, 'elements') and strip.elements:
+                        first_elem = strip.elements[0]
+                        if hasattr(first_elem, 'filename') and first_elem.filename:
+                            fp = os.path.join(norm_path(strip.directory), first_elem.filename)
+                            if os.path.exists(fp):
+                                ext = os.path.splitext(fp)[1].lower()
+                                if ext in self.IMAGE_EXTS:
+                                    full_seq = self.detect_image_sequence(fp)
+                                    if full_seq:
+                                        assets['sequences'].extend(full_seq)
+                                    else:
+                                        for el in strip.elements:
+                                            if hasattr(el, 'filename') and el.filename:
+                                                ep = os.path.join(norm_path(strip.directory), el.filename)
+                                                if os.path.exists(ep):
+                                                    assets['sequences'].append(ep)
+        
+        # Rigid body cache
+        if hasattr(scene, 'rigidbody_world') and scene.rigidbody_world:
+            if getattr(scene.rigidbody_world, 'point_cache', None) and getattr(scene.rigidbody_world.point_cache, 'use_external', False):
+                fp = getattr(scene.rigidbody_world.point_cache, 'filepath', '')
+                if fp:
+                    nd = norm_path(fp)
+                    parent = os.path.dirname(nd)
+                    if os.path.exists(parent):
+                        assets['folders'].append(parent)
+        
+        # Default blendcache folder
+        blend_filepath = bpy.data.filepath
+        if blend_filepath:
+            blend_dir = os.path.dirname(blend_filepath)
+            base_name = os.path.splitext(os.path.basename(blend_filepath))[0]
+            default_cache = os.path.join(blend_dir, f"blendcache_{base_name}")
+            if os.path.exists(default_cache) and os.path.isdir(default_cache):
+                assets['folders'].append(default_cache)
+
+        # 4. Process collected datablocks → file paths
+        
+        # Materials → node trees → images
+        for mat in scene_materials:
+            if mat.node_tree:
+                self._collect_images_from_node_tree(mat.node_tree, scene_images)
+        
+        # Worlds → node trees → images
+        for world in scene_worlds:
+            if world.node_tree:
+                self._collect_images_from_node_tree(world.node_tree, scene_images)
+        
+        # Lights → node trees → IES + images
+        for light in scene_lights_data:
+            light_lib = getattr(light, 'library', None)
+            if getattr(light, 'node_tree', None):
+                self._collect_images_from_node_tree(light.node_tree, scene_images)
+                for node in light.node_tree.nodes:
+                    if node.type == 'TEX_IES' and hasattr(node, 'filepath') and node.filepath:
+                        assets['other'].append(norm_path(node.filepath, library=light_lib))
+        
+        # Camera backgrounds
+        for cam in scene_cameras_data:
+            cam_lib = getattr(cam, 'library', None)
+            if hasattr(cam, 'background_images'):
+                for bg in cam.background_images:
+                    if bg.image and not bg.image.packed_file:
+                        scene_images.add(bg.image)
+            if hasattr(cam, 'background_clips'):
+                for bg_clip in cam.background_clips:
+                    if bg_clip.clip:
+                        scene_movieclips.add(bg_clip.clip)
+
+        # Process Images → classify by source (same logic as main scanner)
+        for img in scene_images:
+            if not img.filepath or img.packed_file:
+                continue
+            img_source = getattr(img, 'source', 'FILE')
+            if img_source in ('GENERATED', 'VIEWER'):
+                continue
+            
+            img_lib = getattr(img, 'library', None)
+            if img_source == 'TILED':
+                raw_fp = img.filepath
+                abs_fp = norm_path(raw_fp, library=img_lib)
+                if '<UDIM>' in raw_fp or '<udim>' in raw_fp or '<UDIM>' in abs_fp or '<udim>' in abs_fp:
+                    udim_dir = os.path.dirname(abs_fp)
+                    udim_name = os.path.basename(raw_fp)
+                    parts = re.split(r'<udim>', udim_name, flags=re.IGNORECASE)
+                    if len(parts) == 2:
+                        prefix, suffix = parts
+                        import glob as _glob
+                        search = f"{_glob.escape(prefix)}*{_glob.escape(suffix)}"
+                        found = _glob.glob(os.path.join(_glob.escape(udim_dir), search))
+                        matched = [f for f in found if re.match(f"^{re.escape(prefix)}\\d{{4}}{re.escape(suffix)}$", os.path.basename(f))]
+                        if matched:
+                            assets['sequences'].extend(matched)
+                continue
+            
+            if img_source == 'SEQUENCE':
+                path = norm_path(img.filepath, library=img_lib)
+                seq = self.detect_image_sequence(path)
+                if seq:
+                    assets['sequences'].extend(seq)
+                else:
+                    assets['sequences'].append(path)
+                continue
+            
+            if img_source == 'MOVIE':
+                assets['videos'].append(norm_path(img.filepath, library=img_lib))
+                continue
+            
+            # FILE
+            path = norm_path(img.filepath, library=img_lib)
+            ext = os.path.splitext(path)[1].lower()
+            if ext in self.IMAGE_EXTS:
+                assets['images'].append(path)
+            elif ext in self.VIDEO_EXTS:
+                assets['videos'].append(path)
+            else:
+                assets['other'].append(path)
+        
+        # Movie clips
+        for clip in scene_movieclips:
+            if clip.filepath:
+                clip_lib = getattr(clip, 'library', None)
+                path = norm_path(clip.filepath, library=clip_lib)
+                ext = os.path.splitext(path)[1].lower()
+                if ext in self.VIDEO_EXTS:
+                    assets['videos'].append(path)
+                elif ext in self.IMAGE_EXTS:
+                    seq = self.detect_image_sequence(path)
+                    if seq:
+                        assets['sequences'].extend(seq)
+                    else:
+                        assets['images'].append(path)
+                else:
+                    assets['other'].append(path)
+        
+        # Volumes
+        for vol in scene_volumes:
+            if vol.filepath:
+                vol_lib = getattr(vol, 'library', None)
+                path = norm_path(vol.filepath, library=vol_lib)
+                if os.path.isdir(path):
+                    assets['folders'].append(path)
+                else:
+                    d = os.path.dirname(path)
+                    if os.path.exists(d):
+                        assets['folders'].append(d)
+        
+        # Cache files (Alembic)
+        for cf in scene_cache_files:
+            if cf.filepath:
+                cf_lib = getattr(cf, 'library', None)
+                path = norm_path(cf.filepath, library=cf_lib)
+                if os.path.isdir(path):
+                    assets['folders'].append(path)
+                else:
+                    d = os.path.dirname(path)
+                    if os.path.exists(d):
+                        assets['folders'].append(d)
+
+        # Libraries: only include those referenced by datablocks in this scene
+        if getattr(props, 'include_libraries', True):
+            scene_libs = set()
+            for img in scene_images:
+                if getattr(img, 'library', None):
+                    scene_libs.add(img.library)
+            for mat in scene_materials:
+                if getattr(mat, 'library', None):
+                    scene_libs.add(mat.library)
+            for obj in scene_objects:
+                if getattr(obj, 'library', None):
+                    scene_libs.add(obj.library)
+                if obj.data and getattr(obj.data, 'library', None):
+                    scene_libs.add(obj.data.library)
+            for lib in scene_libs:
+                if lib and lib.filepath:
+                    parent_lib = getattr(lib, 'library', None)
+                    assets['libraries'].append(norm_path(lib.filepath, library=parent_lib))
+        
+        # Fonts
+        if getattr(props, 'include_fonts_sounds', True):
+            for font in scene_fonts_data:
+                if not getattr(font, 'packed_file', None) and font.filepath and font.filepath != "<builtin>":
+                    font_lib = getattr(font, 'library', None)
+                    assets['fonts'].append(norm_path(font.filepath, library=font_lib))
+            
+            # Sounds
+            for sound in scene_speakers:
+                if not getattr(sound, 'packed_file', None) and sound.filepath:
+                    sound_lib = getattr(sound, 'library', None)
+                    assets['sounds'].append(norm_path(sound.filepath, library=sound_lib))
+        
+        # Dedup all
+        for key in assets:
+            assets[key] = list(set(assets[key]))
+        
+        return assets
+
+    def _scan_all_assets(self, context, props, blend_filepath, wm):
+        """Scan ALL bpy.data for external assets (scope=ALL mode).
+        
+        This is the original full-file scan logic extracted from execute().
+        """
+        def norm_path(p, library=None):
+            if not p:
+                return ""
+            try:
+                if library and getattr(library, 'filepath', None):
+                    return os.path.abspath(bpy.path.abspath(p, library=library))
+                return os.path.abspath(bpy.path.abspath(p))
+            except Exception:
+                if p.startswith("//") and library and getattr(library, 'filepath', None):
+                    try:
+                        lib_dir = os.path.dirname(os.path.abspath(bpy.path.abspath(library.filepath)))
+                        clean_rel = p[2:].lstrip("/\\")
+                        return os.path.abspath(os.path.join(lib_dir, clean_rel))
+                    except Exception:
+                        pass
+                return os.path.abspath(p)
+
+        assets = {
+            "images": [], "videos": [], "other": [], "sequences": [],
+            "folders": [], "libraries": [], "fonts": [], "sounds": []
+        }
+        
+        # --- Images (source-classified) ---
+        self.report({'INFO'}, "Scanning image assets...")
+        wm.progress_update(10)
+        
+        for img in bpy.data.images:
+            if not img.packed_file and img.filepath:
+                img_source = getattr(img, 'source', 'FILE')
+                if img_source in ('GENERATED', 'VIEWER'):
+                    continue
+
+                img_lib = getattr(img, 'library', None)
+                if img_source == 'TILED':
+                    raw_fp = img.filepath
+                    abs_fp = norm_path(raw_fp, library=img_lib)
+                    if '<UDIM>' in raw_fp or '<udim>' in raw_fp or '<UDIM>' in abs_fp or '<udim>' in abs_fp:
+                        udim_dir = os.path.dirname(abs_fp)
+                        udim_name = os.path.basename(raw_fp)
+                        escaped_dir = glob.escape(udim_dir)
+                        parts = re.split(r'<udim>', udim_name, flags=re.IGNORECASE)
+                        if len(parts) == 2:
+                            prefix, suffix = parts
+                            search_pattern = f"{glob.escape(prefix)}*{glob.escape(suffix)}"
+                            found_tiles = glob.glob(os.path.join(escaped_dir, search_pattern))
+                            matched_tiles = [f for f in found_tiles if re.match(f"^{re.escape(prefix)}\\d{{4}}{re.escape(suffix)}$", os.path.basename(f))]
+                            if matched_tiles:
+                                assets['sequences'].extend(matched_tiles)
+                                print(f"DEBUG: Found {len(matched_tiles)} UDIM tiles for {img.name}")
+                                continue
+                            else:
+                                self.report({'WARNING'}, f"UDIM tiles not found on disk for: {img.name} ({abs_fp})")
+                                continue
+                    if hasattr(img, 'tiles') and img.tiles:
+                        base_path = norm_path(img.filepath, library=img_lib)
+                        found_any = False
+                        for tile in img.tiles:
+                            tile_str = str(tile.number).zfill(4)
+                            tile_path = re.sub(r'\d{4}', tile_str, base_path, count=1)
+                            if os.path.exists(tile_path):
+                                assets['sequences'].append(tile_path)
+                                found_any = True
+                        if found_any:
+                            continue
+                    self.report({'WARNING'}, f"UDIM image has no resolvable tiles: {img.name}")
+                    continue
+
+                if img_source == 'SEQUENCE':
+                    path = norm_path(img.filepath, library=img_lib)
+                    if not os.path.exists(path):
+                        self.report({'WARNING'}, f"Image sequence source file missing: {os.path.basename(path)}")
+                        assets['sequences'].append(path)
+                        continue
+                    sequence_files = self.detect_image_sequence(path)
+                    if sequence_files:
+                        assets['sequences'].extend(sequence_files)
+                        self.report({'INFO'}, f"Found image sequence: {len(sequence_files)} files for {img.name}")
+                    else:
+                        assets['sequences'].append(path)
+                        self.report({'WARNING'}, f"Sequence '{img.name}' detected but pattern unrecognized, packing single frame")
+                    continue
+
+                if img_source == 'MOVIE':
+                    path = norm_path(img.filepath, library=img_lib)
+                    assets['videos'].append(path)
+                    continue
+
+                # FILE
+                path = norm_path(img.filepath, library=img_lib)
+                ext = os.path.splitext(path)[1].lower()
+                if ext in self.IMAGE_EXTS:
+                    assets['images'].append(path)
+                elif ext in self.VIDEO_EXTS:
+                    assets['videos'].append(path)
+                else:
+                    assets['other'].append(path)
+        
+        # --- Movie clips ---
+        self.report({'INFO'}, "Scanning movie clips...")
+        for clip in getattr(bpy.data, 'movieclips', []):
+            if clip.filepath:
+                clip_lib = getattr(clip, 'library', None)
+                path = norm_path(clip.filepath, library=clip_lib)
+                ext = os.path.splitext(path)[1].lower()
+                if ext in self.VIDEO_EXTS:
+                    assets['videos'].append(path)
+                elif ext in self.IMAGE_EXTS:
+                    seq = self.detect_image_sequence(path)
+                    if seq:
+                        assets['sequences'].extend(seq)
+                    else:
+                        assets['images'].append(path)
+                else:
+                    assets['other'].append(path)
+        
+        # --- Camera backgrounds ---
+        self.report({'INFO'}, "Scanning camera backgrounds...")
+        for camera in bpy.data.cameras:
+            cam_lib = getattr(camera, 'library', None)
+            if hasattr(camera, 'background_images'):
+                for bg_img in camera.background_images:
+                    if bg_img.image and not bg_img.image.packed_file and bg_img.image.filepath:
+                        img_lib = getattr(bg_img.image, 'library', cam_lib)
+                        path = norm_path(bg_img.image.filepath, library=img_lib)
+                        ext = os.path.splitext(path)[1].lower()
+                        if ext in self.IMAGE_EXTS:
+                            seq = self.detect_image_sequence(path)
+                            if seq:
+                                assets['sequences'].extend(seq)
+                            else:
+                                assets['images'].append(path)
+                        elif ext in self.VIDEO_EXTS:
+                            assets['videos'].append(path)
+                        else:
+                            assets['other'].append(path)
+            if hasattr(camera, 'background_clips'):
+                for bg_clip in camera.background_clips:
+                    if bg_clip.clip and bg_clip.clip.filepath:
+                        clip_lib = getattr(bg_clip.clip, 'library', cam_lib)
+                        path = norm_path(bg_clip.clip.filepath, library=clip_lib)
+                        ext = os.path.splitext(path)[1].lower()
+                        if ext in self.VIDEO_EXTS:
+                            assets['videos'].append(path)
+                        elif ext in self.IMAGE_EXTS:
+                            seq = self.detect_image_sequence(path)
+                            if seq:
+                                assets['sequences'].extend(seq)
+                            else:
+                                assets['images'].append(path)
+                        else:
+                            assets['other'].append(path)
+        
+        # --- World environments ---
+        self.report({'INFO'}, "Scanning world environments...")
+        for world in bpy.data.worlds:
+            world_lib = getattr(world, 'library', None)
+            if world.node_tree:
+                for node in world.node_tree.nodes:
+                    if node.type == 'TEX_ENVIRONMENT' and hasattr(node, 'image'):
+                        if node.image and not node.image.packed_file and node.image.filepath:
+                            img_lib = getattr(node.image, 'library', world_lib)
+                            path = norm_path(node.image.filepath, library=img_lib)
+                            ext = os.path.splitext(path)[1].lower()
+                            if ext in self.IMAGE_EXTS:
+                                assets['images'].append(path)
+                            else:
+                                assets['other'].append(path)
+        
+        # --- Material movie texture nodes ---
+        self.report({'INFO'}, "Scanning material textures...")
+        for material in bpy.data.materials:
+            mat_lib = getattr(material, 'library', None)
+            if material.node_tree:
+                for node in material.node_tree.nodes:
+                    if node.type == 'TEX_MOVIE' and hasattr(node, 'movie'):
+                        if node.movie and node.movie.filepath:
+                            movie_lib = getattr(node.movie, 'library', mat_lib)
+                            path = norm_path(node.movie.filepath, library=movie_lib)
+                            ext = os.path.splitext(path)[1].lower()
+                            if ext in self.VIDEO_EXTS:
+                                assets['videos'].append(path)
+                            else:
+                                assets['other'].append(path)
+
+        wm.progress_update(30)
+
+        # --- VSE ---
+        self.report({'INFO'}, "Scanning Video Sequence Editor...")
+        vse_strips = get_vse_sequences(context.scene)
+        if vse_strips:
+            for strip in vse_strips:
+                if hasattr(strip, 'filepath') and strip.filepath:
+                    path = norm_path(strip.filepath)
+                    ext = os.path.splitext(path)[1].lower()
+                    if ext in self.VIDEO_EXTS:
+                        assets['videos'].append(path)
+                    elif ext in self.IMAGE_EXTS:
+                        seq = self.detect_image_sequence(path)
+                        if seq:
+                            assets['sequences'].extend(seq)
+                        else:
+                            assets['images'].append(path)
+                    else:
+                        assets['other'].append(path)
+                elif hasattr(strip, 'directory') and strip.directory:
+                    if hasattr(strip, 'elements') and strip.elements:
+                        first_elem = strip.elements[0]
+                        if hasattr(first_elem, 'filename') and first_elem.filename:
+                            first_path = os.path.join(norm_path(strip.directory), first_elem.filename)
+                            if os.path.exists(first_path):
+                                ext = os.path.splitext(first_path)[1].lower()
+                                if ext in self.IMAGE_EXTS:
+                                    full_seq = self.detect_image_sequence(first_path)
+                                    if full_seq:
+                                        assets['sequences'].extend(full_seq)
+                                    else:
+                                        for element in strip.elements:
+                                            if hasattr(element, 'filename') and element.filename:
+                                                ep = os.path.join(norm_path(strip.directory), element.filename)
+                                                if os.path.exists(ep):
+                                                    assets['sequences'].append(ep)
+
+        # --- Compositor ---
+        self.report({'INFO'}, "Scanning Compositor nodes...")
+        comp_tree = get_compositor_tree()
+        if comp_tree:
+            for node in comp_tree.nodes:
+                if node.type == 'MOVIE_CLIP' and hasattr(node, 'clip'):
+                    if node.clip and node.clip.filepath:
+                        clip_lib = getattr(node.clip, 'library', None)
+                        path = norm_path(node.clip.filepath, library=clip_lib)
+                        ext = os.path.splitext(path)[1].lower()
+                        if ext in self.VIDEO_EXTS:
+                            assets['videos'].append(path)
+                        elif ext in self.IMAGE_EXTS:
+                            seq = self.detect_image_sequence(path)
+                            if seq:
+                                assets['sequences'].extend(seq)
+                            else:
+                                assets['images'].append(path)
+                        else:
+                            assets['other'].append(path)
+
+        # --- Volumes & Cache files ---
+        self.report({'INFO'}, "Scanning volumes and cache files...")
+        for volume in getattr(bpy.data, 'volumes', []):
+            if volume.filepath:
+                vol_lib = getattr(volume, 'library', None)
+                path = norm_path(volume.filepath, library=vol_lib)
+                if os.path.isdir(path):
+                    assets['folders'].append(path)
+                else:
+                    d = os.path.dirname(path)
+                    if os.path.exists(d):
+                        assets['folders'].append(d)
+        for cache_file in getattr(bpy.data, 'cache_files', []):
+            if cache_file.filepath:
+                cf_lib = getattr(cache_file, 'library', None)
+                path = norm_path(cache_file.filepath, library=cf_lib)
+                if os.path.isdir(path):
+                    assets['folders'].append(path)
+                else:
+                    d = os.path.dirname(path)
+                    if os.path.exists(d):
+                        assets['folders'].append(d)
+
+        # --- Simulation caches ---
+        self.report({'INFO'}, "Scanning simulation caches...")
+        def add_cache_folder(p, library=None):
+            if not p:
+                return
+            n = norm_path(p, library=library)
+            if os.path.exists(n) and os.path.isdir(n):
+                assets['folders'].append(n)
+            elif os.path.exists(os.path.dirname(n)):
+                assets['folders'].append(os.path.dirname(n))
+        
+        if blend_filepath:
+            blend_dir = os.path.dirname(blend_filepath)
+            base_name = os.path.splitext(os.path.basename(blend_filepath))[0]
+            default_cache = os.path.join(blend_dir, f"blendcache_{base_name}")
+            if os.path.exists(default_cache) and os.path.isdir(default_cache):
+                assets['folders'].append(default_cache)
+        
+        for obj in bpy.data.objects:
+            obj_lib = getattr(obj, 'library', None)
+            for mod in obj.modifiers:
+                if mod.type == 'FLUID' and hasattr(mod, 'domain_settings') and mod.domain_settings:
+                    ds = mod.domain_settings
+                    add_cache_folder(getattr(ds, 'cache_directory', ''), library=obj_lib)
+                    add_cache_folder(getattr(ds, 'noise_cache_directory', ''), library=obj_lib)
+                    add_cache_folder(getattr(ds, 'mesh_cache_directory', ''), library=obj_lib)
+                    add_cache_folder(getattr(ds, 'particles_cache_directory', ''), library=obj_lib)
+                elif mod.type == 'NODES':
+                    add_cache_folder(getattr(mod, 'bake_directory', ''), library=obj_lib)
+                elif mod.type == 'CLOTH' and getattr(mod, 'point_cache', None) and getattr(mod.point_cache, 'use_external', False):
+                    add_cache_folder(getattr(mod.point_cache, 'filepath', ''), library=obj_lib)
+                elif mod.type == 'SOFT_BODY' and getattr(mod, 'point_cache', None) and getattr(mod.point_cache, 'use_external', False):
+                    add_cache_folder(getattr(mod.point_cache, 'filepath', ''), library=obj_lib)
+                elif mod.type == 'DYNAMIC_PAINT' and hasattr(mod, 'canvas_settings') and mod.canvas_settings:
+                    for surface in mod.canvas_settings.canvas_surfaces:
+                        if getattr(surface, 'point_cache', None) and getattr(surface.point_cache, 'use_external', False):
+                            add_cache_folder(getattr(surface.point_cache, 'filepath', ''), library=obj_lib)
+            for psys in obj.particle_systems:
+                if getattr(psys, 'point_cache', None) and getattr(psys.point_cache, 'use_external', False):
+                    add_cache_folder(getattr(psys.point_cache, 'filepath', ''), library=obj_lib)
+        for scene in bpy.data.scenes:
+            if hasattr(scene, 'rigidbody_world') and scene.rigidbody_world:
+                if getattr(scene.rigidbody_world, 'point_cache', None) and getattr(scene.rigidbody_world.point_cache, 'use_external', False):
+                    add_cache_folder(getattr(scene.rigidbody_world.point_cache, 'filepath', ''))
+        assets['folders'] = list(set(assets['folders']))
+
+        # --- Libraries ---
+        if getattr(props, 'include_libraries', True):
+            self.report({'INFO'}, "Scanning linked libraries...")
+            for lib in getattr(bpy.data, 'libraries', []):
+                if lib.filepath:
+                    parent_lib = getattr(lib, 'library', None)
+                    assets['libraries'].append(norm_path(lib.filepath, library=parent_lib))
+            assets['libraries'] = list(set(assets['libraries']))
+
+        # --- Fonts & Sounds ---
+        if getattr(props, 'include_fonts_sounds', True):
+            self.report({'INFO'}, "Scanning fonts & sounds...")
+            for font in getattr(bpy.data, 'fonts', []):
+                if not getattr(font, 'packed_file', None) and font.filepath and font.filepath != "<builtin>":
+                    font_lib = getattr(font, 'library', None)
+                    assets['fonts'].append(norm_path(font.filepath, library=font_lib))
+            assets['fonts'] = list(set(assets['fonts']))
+            for sound in getattr(bpy.data, 'sounds', []):
+                if not getattr(sound, 'packed_file', None) and sound.filepath:
+                    sound_lib = getattr(sound, 'library', None)
+                    assets['sounds'].append(norm_path(sound.filepath, library=sound_lib))
+            assets['sounds'] = list(set(assets['sounds']))
+
+        # --- Node groups (TEX_ENVIRONMENT only) ---
+        for ng in getattr(bpy.data, 'node_groups', []):
+            ng_lib = getattr(ng, 'library', None)
+            if getattr(ng, 'nodes', None):
+                for node in ng.nodes:
+                    if node.type == 'TEX_ENVIRONMENT' and hasattr(node, 'image') and node.image:
+                        if not node.image.packed_file and node.image.filepath:
+                            img_lib = getattr(node.image, 'library', ng_lib)
+                            path = norm_path(node.image.filepath, library=img_lib)
+                            ext = os.path.splitext(path)[1].lower()
+                            if ext in self.IMAGE_EXTS:
+                                assets['images'].append(path)
+                            else:
+                                assets['other'].append(path)
+
+        # --- Lights (IES) ---
+        for light in getattr(bpy.data, 'lights', []):
+            light_lib = getattr(light, 'library', None)
+            if getattr(light, 'node_tree', None):
+                for node in light.node_tree.nodes:
+                    if node.type == 'TEX_IES' and hasattr(node, 'filepath') and node.filepath:
+                        assets['other'].append(norm_path(node.filepath, library=light_lib))
+
+        # Final dedup
+        for key in assets:
+            assets[key] = list(set(assets[key]))
+        
+        return assets
+
     def execute(self, context):
         props = context.scene.asset_packer_props
         
@@ -470,11 +1384,37 @@ class ASSETPACKER_OT_scan_assets(Operator):
             self.report({'ERROR'}, "Please save the .blend file first")
             return {'CANCELLED'}
         
+        # Determine scene scope
+        scene_scope = getattr(props, 'scene_scope', 'ALL')
+        target_scene = None
+        if scene_scope == 'ACTIVE':
+            target_scene = context.scene
+            self.report({'INFO'}, f"Scene scope: Active Scene — '{target_scene.name}'")
+        elif scene_scope == 'SELECTED':
+            scene_name = getattr(props, 'target_scene_name', '')
+            if scene_name and scene_name in bpy.data.scenes:
+                target_scene = bpy.data.scenes[scene_name]
+                self.report({'INFO'}, f"Scene scope: Selected Scene — '{target_scene.name}'")
+            else:
+                self.report({'ERROR'}, f"Selected scene '{scene_name}' not found")
+                return {'CANCELLED'}
+        else:
+            self.report({'INFO'}, "Scene scope: All Scenes (Entire File)")
+        
         # Create output directory
         os.makedirs(props.output_dir, exist_ok=True)
         
         # Initialize counters and lists
-        assets = {"images": [], "videos": [], "other": [], "sequences": [], "folders": []}
+        assets = {
+            "images": [], 
+            "videos": [], 
+            "other": [], 
+            "sequences": [], 
+            "folders": [],
+            "libraries": [],
+            "fonts": [],
+            "sounds": []
+        }
         copied = 0
         missing = 0
         
@@ -483,176 +1423,20 @@ class ASSETPACKER_OT_scan_assets(Operator):
         wm.progress_begin(0, 100)
         
         try:
-            # Scan all images
-            self.report({'INFO'}, "Scanning image assets...")
-            wm.progress_update(10)
+            if target_scene is not None:
+                self.report({'INFO'}, f"Scanning assets for scene: {target_scene.name}...")
+                wm.progress_update(10)
+                assets = self.collect_scene_assets(target_scene, props)
+                wm.progress_update(40)
             
-            def norm_path(p): 
-                return os.path.abspath(bpy.path.abspath(p))
+            # Full-file scan (only when scope is ALL)
+            if target_scene is None:
+                assets = self._scan_all_assets(context, props, blend_filepath, wm)
             
-            for img in bpy.data.images:
-                if not img.packed_file and img.filepath:
-                    path = norm_path(img.filepath)
-                    ext = os.path.splitext(path)[1].lower()
-                    
-                    if ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                        # Check if it's part of an image sequence
-                        sequence_files = self.detect_image_sequence(path)
-                        
-                        if len(sequence_files) > 1:
-                            # It's a sequence - add all files
-                            assets['sequences'].extend(sequence_files)
-                            self.report({'INFO'}, f"Found image sequence: {len(sequence_files)} files starting with {os.path.basename(sequence_files[0])}")
-                            print(f"DEBUG: Image sequence detected for {path}")
-                            print(f"DEBUG: Found {len(sequence_files)} files in sequence")
-                        else:
-                            # Single image
-                            assets['images'].append(path)
-                            print(f"DEBUG: Single image: {path}")
-                            
-                    elif ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v']:
-                        assets['videos'].append(path)
-                    else:
-                        assets['other'].append(path)
-            
-            # Remove duplicates from sequences
-            assets['sequences'] = list(set(assets['sequences']))
-            
-            # Scan movie clips
-            self.report({'INFO'}, "Scanning movie clips...")
-            for clip in getattr(bpy.data, 'movieclips', []):
-                if clip.filepath:
-                    path = norm_path(clip.filepath)
-                    ext = os.path.splitext(path)[1].lower()
-                    
-                    if ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv']:
-                        assets['videos'].append(path)
-                        print(f"DEBUG: Movie clip: {path}")
-                    elif ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                        # Check if it's part of an image sequence
-                        sequence_files = self.detect_image_sequence(path)
-                        
-                        if len(sequence_files) > 1:
-                            assets['sequences'].extend(sequence_files)
-                            self.report({'INFO'}, f"Found movie clip sequence: {len(sequence_files)} files")
-                            print(f"DEBUG: Movie clip sequence detected for {path}")
-                        else:
-                            assets['images'].append(path)
-                            print(f"DEBUG: Movie clip image: {path}")
-                    else:
-                        assets['other'].append(path)
-            
-            # Scan camera background images
-            self.report({'INFO'}, "Scanning camera background images...")
-            for camera in bpy.data.cameras:
-                if hasattr(camera, 'background_images'):
-                    for bg_img in camera.background_images:
-                        if bg_img.image and not bg_img.image.packed_file and bg_img.image.filepath:
-                            path = norm_path(bg_img.image.filepath)
-                            ext = os.path.splitext(path)[1].lower()
-                            
-                            if ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                                # Check if it's part of an image sequence
-                                sequence_files = self.detect_image_sequence(path)
-                                
-                                if len(sequence_files) > 1:
-                                    assets['sequences'].extend(sequence_files)
-                                    self.report({'INFO'}, f"Found camera background sequence: {len(sequence_files)} files")
-                                    print(f"DEBUG: Camera background sequence detected for {path}")
-                                else:
-                                    assets['images'].append(path)
-                                    print(f"DEBUG: Camera background image: {path}")
-                            elif ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv']:
-                                assets['videos'].append(path)
-                                print(f"DEBUG: Camera background video: {path}")
-                            else:
-                                assets['other'].append(path)
-                
-                # Check for camera background clips/videos (newer Blender versions)
-                if hasattr(camera, 'background_clips'):
-                    for bg_clip in camera.background_clips:
-                        if bg_clip.clip and bg_clip.clip.filepath:
-                            path = norm_path(bg_clip.clip.filepath)
-                            ext = os.path.splitext(path)[1].lower()
-                            
-                            if ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv']:
-                                assets['videos'].append(path)
-                                print(f"DEBUG: Camera background clip: {path}")
-                            elif ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                                # Check if it's part of an image sequence
-                                sequence_files = self.detect_image_sequence(path)
-                                
-                                if len(sequence_files) > 1:
-                                    assets['sequences'].extend(sequence_files)
-                                    self.report({'INFO'}, f"Found camera clip sequence: {len(sequence_files)} files")
-                                    print(f"DEBUG: Camera clip sequence detected for {path}")
-                                else:
-                                    assets['images'].append(path)
-                                    print(f"DEBUG: Camera clip image: {path}")
-                            else:
-                                assets['other'].append(path)
-            
-            # Scan world background images (HDRI environments)
-            self.report({'INFO'}, "Scanning world environments...")
-            for world in bpy.data.worlds:
-                if world.node_tree:
-                    for node in world.node_tree.nodes:
-                        if node.type == 'TEX_ENVIRONMENT' and hasattr(node, 'image'):
-                            if node.image and not node.image.packed_file and node.image.filepath:
-                                path = norm_path(node.image.filepath)
-                                ext = os.path.splitext(path)[1].lower()
-                                
-                                if ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                                    assets['images'].append(path)
-                                    print(f"DEBUG: World environment image: {path}")
-                                else:
-                                    assets['other'].append(path)
-            
-            # Scan material node textures
-            self.report({'INFO'}, "Scanning material textures...")
-            for material in bpy.data.materials:
-                if material.node_tree:
-                    for node in material.node_tree.nodes:
-                        if node.type == 'TEX_IMAGE' and hasattr(node, 'image'):
-                            if node.image and not node.image.packed_file and node.image.filepath:
-                                path = norm_path(node.image.filepath)
-                                ext = os.path.splitext(path)[1].lower()
-                                
-                                if ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                                    # Check if it's part of an image sequence
-                                    sequence_files = self.detect_image_sequence(path)
-                                    
-                                    if len(sequence_files) > 1:
-                                        assets['sequences'].extend(sequence_files)
-                                        self.report({'INFO'}, f"Found material texture sequence: {len(sequence_files)} files")
-                                        print(f"DEBUG: Material texture sequence detected for {path}")
-                                    else:
-                                        assets['images'].append(path)
-                                        print(f"DEBUG: Material texture: {path}")
-                                elif ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv']:
-                                    assets['videos'].append(path)
-                                    print(f"DEBUG: Material video texture: {path}")
-                                else:
-                                    assets['other'].append(path)
-                        
-                        # Check for movie texture nodes (newer Blender versions)
-                        elif node.type == 'TEX_MOVIE' and hasattr(node, 'movie'):
-                            if node.movie and node.movie.filepath:
-                                path = norm_path(node.movie.filepath)
-                                ext = os.path.splitext(path)[1].lower()
-                                
-                                if ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv']:
-                                    assets['videos'].append(path)
-                                    print(f"DEBUG: Material movie texture: {path}")
-                                else:
-                                    assets['other'].append(path)
-            
-            wm.progress_update(30)
-
-            # Optionally scan enabled Blender add-ons
-            addons_modules = []   # list of (module_name, root_path, is_package)
-            addon_files = []      # list of (module_name, root_path, src_file) - only non built-in
-            builtin_modules = set()  # set of built-in enabled addon module names (skipped from packing)
+            # Addons scanning is always done after asset scanning (regardless of scope)
+            addons_modules = []
+            addon_files = []
+            builtin_modules = set()
             if props.include_addons:
                 self.report({'INFO'}, "Scanning enabled add-ons...")
                 try:
@@ -728,169 +1512,8 @@ class ASSETPACKER_OT_scan_assets(Operator):
                     self.report({'INFO'}, f"Found {len(addons_modules)} enabled add-ons, {len(addon_files)} files (excluding {len(builtin_modules)} built-in modules)")
                 except Exception as e:
                     self.report({'WARNING'}, f"Add-on scan failed: {e}")
-            
-            # Scan Video Sequence Editor strips (safe across versions)
-            self.report({'INFO'}, "Scanning Video Sequence Editor...")
-            vse_strips = get_vse_sequences(bpy.context.scene)
-            if vse_strips:
-                for strip in vse_strips:
-                    if hasattr(strip, 'filepath') and strip.filepath:
-                        path = norm_path(strip.filepath)
-                        ext = os.path.splitext(path)[1].lower()
-                        
-                        if ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv']:
-                            assets['videos'].append(path)
-                            print(f"DEBUG: VSE video strip: {path}")
-                        elif ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                            # Check if it's part of an image sequence
-                            sequence_files = self.detect_image_sequence(path)
-                            
-                            if len(sequence_files) > 1:
-                                assets['sequences'].extend(sequence_files)
-                                self.report({'INFO'}, f"Found VSE image sequence: {len(sequence_files)} files")
-                                print(f"DEBUG: VSE sequence detected for {path}")
-                            else:
-                                assets['images'].append(path)
-                                print(f"DEBUG: VSE image strip: {path}")
-                        else:
-                            assets['other'].append(path)
-                    
-                    # Check for image strips with directory (image sequences)
-                    elif hasattr(strip, 'directory') and strip.directory:
-                        if hasattr(strip, 'elements'):
-                            for element in strip.elements:
-                                if hasattr(element, 'filename') and element.filename:
-                                    path = os.path.join(norm_path(strip.directory), element.filename)
-                                    if os.path.exists(path):
-                                        ext = os.path.splitext(path)[1].lower()
-                                        
-                                        if ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                                            assets['sequences'].append(path)
-                                            print(f"DEBUG: VSE sequence element: {path}")
-            
-            # Scan Compositor nodes (safe for Blender 5.0)
-            self.report({'INFO'}, "Scanning Compositor nodes...")
-            comp_tree = get_compositor_tree()
-            if comp_tree:
-                for node in comp_tree.nodes:
-                    if node.type == 'IMAGE' and hasattr(node, 'image'):
-                        if node.image and not node.image.packed_file and node.image.filepath:
-                            path = norm_path(node.image.filepath)
-                            ext = os.path.splitext(path)[1].lower()
-                            
-                            if ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                                # Check if it's part of an image sequence
-                                sequence_files = self.detect_image_sequence(path)
-                                
-                                if len(sequence_files) > 1:
-                                    assets['sequences'].extend(sequence_files)
-                                    self.report({'INFO'}, f"Found compositor sequence: {len(sequence_files)} files")
-                                    print(f"DEBUG: Compositor sequence detected for {path}")
-                                else:
-                                    assets['images'].append(path)
-                                    print(f"DEBUG: Compositor image: {path}")
-                            elif ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv']:
-                                assets['videos'].append(path)
-                                print(f"DEBUG: Compositor video: {path}")
-                            else:
-                                assets['other'].append(path)
-                    
-                    elif node.type == 'MOVIE_CLIP' and hasattr(node, 'clip'):
-                        if node.clip and node.clip.filepath:
-                            path = norm_path(node.clip.filepath)
-                            ext = os.path.splitext(path)[1].lower()
-                            
-                            if ext in ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv']:
-                                assets['videos'].append(path)
-                                print(f"DEBUG: Compositor movie clip: {path}")
-                            elif ext in ['.png', '.jpg', '.jpeg', '.tif', '.tga', '.exr', '.dpx', '.cin', '.hdr']:
-                                # Check if it's part of an image sequence
-                                sequence_files = self.detect_image_sequence(path)
-                                
-                                if len(sequence_files) > 1:
-                                    assets['sequences'].extend(sequence_files)
-                                    self.report({'INFO'}, f"Found compositor clip sequence: {len(sequence_files)} files")
-                                    print(f"DEBUG: Compositor clip sequence detected for {path}")
-                                else:
-                                    assets['images'].append(path)
-                                    print(f"DEBUG: Compositor clip image: {path}")
-                                Assets['other'].append(path)
-            
-            # Scan volumes and cache files
-            self.report({'INFO'}, "Scanning volumes and cache files...")
-            for volume in getattr(bpy.data, 'volumes', []):
-                if volume.filepath:
-                    path = norm_path(volume.filepath)
-                    # Volumes often consist of sequences of VDB files, grab the whole folder if it's external
-                    if os.path.isdir(path):
-                        assets['folders'].append(path)
-                    else:
-                        dir_path = os.path.dirname(path)
-                        if os.path.exists(dir_path):
-                            assets['folders'].append(dir_path)
 
-            for cache_file in getattr(bpy.data, 'cache_files', []):
-                if cache_file.filepath:
-                    path = norm_path(cache_file.filepath)
-                    if os.path.isdir(path):
-                        assets['folders'].append(path)
-                    else:
-                        dir_path = os.path.dirname(path)
-                        if os.path.exists(dir_path):
-                            assets['folders'].append(dir_path)
 
-            # Scan simulation caches (Fluid, Cloth, Particles, SoftBody, DynamicPaint, Geo Nodes)
-            self.report({'INFO'}, "Scanning simulation caches...")
-            
-            def add_cache_folder(path):
-                if not path: return
-                norm = norm_path(path)
-                if os.path.exists(norm) and os.path.isdir(norm):
-                    assets['folders'].append(norm)
-                elif os.path.exists(os.path.dirname(norm)):
-                    assets['folders'].append(os.path.dirname(norm))
-            
-            # 1. Default blendcache folder
-            if blend_filepath:
-                blend_dir = os.path.dirname(blend_filepath)
-                base_name = os.path.splitext(os.path.basename(blend_filepath))[0]
-                default_cache_dir = os.path.join(blend_dir, f"blendcache_{base_name}")
-                if os.path.exists(default_cache_dir) and os.path.isdir(default_cache_dir):
-                    assets['folders'].append(default_cache_dir)
-            
-            # 2. Modifiers and Particle Systems caches
-            for obj in bpy.data.objects:
-                for mod in obj.modifiers:
-                    if mod.type == 'FLUID':
-                        if hasattr(mod, 'domain_settings') and mod.domain_settings:
-                            ds = mod.domain_settings
-                            add_cache_folder(getattr(ds, 'cache_directory', ''))
-                            add_cache_folder(getattr(ds, 'noise_cache_directory', ''))
-                            add_cache_folder(getattr(ds, 'mesh_cache_directory', ''))
-                            add_cache_folder(getattr(ds, 'particles_cache_directory', ''))
-                    elif mod.type == 'NODES':
-                        add_cache_folder(getattr(mod, 'bake_directory', ''))
-                    elif mod.type == 'CLOTH' and hasattr(mod, 'point_cache') and getattr(mod.point_cache, 'use_external', False):
-                        add_cache_folder(getattr(mod.point_cache, 'filepath', ''))
-                    elif mod.type == 'SOFT_BODY' and hasattr(mod, 'point_cache') and getattr(mod.point_cache, 'use_external', False):
-                        add_cache_folder(getattr(mod.point_cache, 'filepath', ''))
-                    elif mod.type == 'DYNAMIC_PAINT' and hasattr(mod, 'canvas_settings'):
-                        for surface in mod.canvas_settings.canvas_surfaces:
-                            if hasattr(surface, 'point_cache') and getattr(surface.point_cache, 'use_external', False):
-                                add_cache_folder(getattr(surface.point_cache, 'filepath', ''))
-                
-                for psys in obj.particle_systems:
-                    if hasattr(psys, 'point_cache') and getattr(psys.point_cache, 'use_external', False):
-                        add_cache_folder(getattr(psys.point_cache, 'filepath', ''))
-
-            # 3. Rigid Body cache
-            for scene in bpy.data.scenes:
-                if hasattr(scene, 'rigidbody_world') and scene.rigidbody_world:
-                    if hasattr(scene.rigidbody_world, 'point_cache') and getattr(scene.rigidbody_world.point_cache, 'use_external', False):
-                        add_cache_folder(getattr(scene.rigidbody_world.point_cache, 'filepath', ''))
-
-            # Remove duplicate folders
-            assets['folders'] = list(set(assets['folders']))
             
             # Copy blend file if requested
             blend_copied = False
@@ -910,7 +1533,16 @@ class ASSETPACKER_OT_scan_assets(Operator):
                     blend_dest = f"Failed: {blend_name}"
             
             # Copy all assets
-            all_files = assets.get("images", []) + assets.get("videos", []) + assets.get("other", []) + assets.get("sequences", []) + assets.get("folders", [])
+            all_files = (
+                assets.get("images", []) + 
+                assets.get("videos", []) + 
+                assets.get("other", []) + 
+                assets.get("sequences", []) + 
+                assets.get("folders", []) +
+                assets.get("libraries", []) +
+                assets.get("fonts", []) +
+                assets.get("sounds", [])
+            )
             
             if not all_files:
                 self.report({'INFO'}, "No external assets found to pack")
@@ -1068,11 +1700,16 @@ class ASSETPACKER_OT_scan_assets(Operator):
             log_lines.append(f"   • Single Images: {len(assets.get('images', []))}")
             log_lines.append(f"     (includes: textures, camera backgrounds, HDRI environments, VSE images, compositor images)")
             log_lines.append(f"   • Image Sequences: {len(assets.get('sequences', []))}")
-            log_lines.append(f"     (includes: texture sequences, camera background sequences, VSE sequences, compositor sequences)")
+            log_lines.append(f"     (includes: texture sequences, camera background sequences, VSE sequences, compositor sequences, UDIMs)")
             log_lines.append(f"   • Videos: {len(assets.get('videos', []))}")
             log_lines.append(f"     (includes: movie clips, camera background videos, material videos, VSE videos, compositor videos)")
             log_lines.append(f"   • Folders / Caches: {len(assets.get('folders', []))}")
             log_lines.append(f"     (includes: Alembic, VDB Volumes, Point Caches, Fluid Domains, Geo Nodes bake directories)")
+            if getattr(props, 'include_libraries', True):
+                log_lines.append(f"   • Linked Libraries (.blend): {len(assets.get('libraries', []))}")
+            if getattr(props, 'include_fonts_sounds', True):
+                log_lines.append(f"   • 3D Fonts: {len(assets.get('fonts', []))}")
+                log_lines.append(f"   • Audio / Sounds: {len(assets.get('sounds', []))}")
             log_lines.append(f"   • Other Files: {len(assets.get('other', []))}")
             if props.include_addons:
                 builtin_count = len(builtin_modules) if 'builtin_modules' in locals() else 0
@@ -1083,7 +1720,7 @@ class ASSETPACKER_OT_scan_assets(Operator):
                 log_lines.append(f"🔗 Assets Relinked: {relink_count}")
             
             with open(log_path, "w", encoding="utf-8") as logf:
-                logf.write("\\n".join(log_lines))
+                logf.write("\n".join(log_lines))
             
             # Update progress - handle WindowManager invalidation
             try:
@@ -1099,9 +1736,12 @@ class ASSETPACKER_OT_scan_assets(Operator):
             # Report results
             sequences_count = len(assets.get('sequences', []))
             images_count = len(assets.get('images', []))
+            libraries_count = len(assets.get('libraries', []))
+            fonts_count = len(assets.get('fonts', []))
+            sounds_count = len(assets.get('sounds', []))
             
             self.report({'INFO'}, f"✅ Packed {copied}/{len(all_files)} assets")
-            self.report({'INFO'}, f"📸 Images: {images_count} | 🎞️ Sequences: {sequences_count}")
+            self.report({'INFO'}, f"📸 Images: {images_count} | 🎞️ Sequences: {sequences_count} | 📚 Libraries: {libraries_count}")
             if props.relink_assets:
                 self.report({'INFO'}, f"🔗 Relinked: {relink_count} assets")
             if missing > 0:
@@ -1116,6 +1756,10 @@ class ASSETPACKER_OT_scan_assets(Operator):
                     layout.separator()
                     layout.label(text=f"Copied: {copied}/{len(all_files)} assets (including {len(assets.get('folders', []))} folders)")
                     layout.label(text=f"Images: {images_count} | Sequences: {sequences_count}")
+                    if libraries_count > 0:
+                        layout.label(text=f"Linked Libraries: {libraries_count}", icon='LINKED')
+                    if fonts_count > 0 or sounds_count > 0:
+                        layout.label(text=f"Fonts: {fonts_count} | Sounds: {sounds_count}", icon='FILE_FONT')
                     if props.relink_assets:
                         layout.label(text=f"Relinked: {relink_count} assets", icon='LINKED')
                     if missing > 0:
